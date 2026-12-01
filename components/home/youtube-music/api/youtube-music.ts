@@ -3,11 +3,72 @@ import "server-only";
 import { AuthType, YTMusic } from "ytmusic-ts";
 
 import env from "@/env.config";
+import { getValue, setValue } from "@/lib/kv/utils";
 
 import { TRACK_STATUS } from "../types";
 
 const DEFAULT_DURATION_SECONDS = 180;
 const PLAYBACK_BUFFER_SECONDS = 30;
+const COOKIE_KEY = "youtube-music:cookie";
+const TRACK_KEY = "youtube-music:track";
+
+interface StoredTrack {
+  name: string;
+  artists: string;
+  thumbnail: string;
+  albumName: string;
+  url: string;
+}
+
+const parseCookie = (cookie: string) =>
+  new Map(
+    cookie.split(";").map((part) => {
+      const [name = "", ...value] = part.trim().split("=");
+      return [name, value.join("=")] as const;
+    }),
+  );
+
+const getFreshCookie = async () => {
+  const seed = env.YTMUSIC_COOKIE;
+
+  if (!seed) {
+    return null;
+  }
+
+  const stored = await getValue(COOKIE_KEY);
+  const saved = stored ? (JSON.parse(stored) as { seed: string; cookie: string }) : null;
+  const cookie = saved?.seed === seed ? saved.cookie : seed;
+
+  const response = await fetch("https://music.youtube.com/", {
+    headers: { cookie, "user-agent": "Mozilla/5.0" },
+    cache: "no-store",
+  });
+
+  const jar = parseCookie(cookie);
+
+  for (const setCookie of response.headers.getSetCookie()) {
+    const [name = "", ...value] = (setCookie.split(";")[0] ?? "").split("=");
+    const joined = value.join("=");
+
+    if (joined) {
+      jar.set(name, joined);
+    } else {
+      jar.delete(name);
+    }
+  }
+
+  const refreshed = [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
+
+  await setValue(COOKIE_KEY, JSON.stringify({ seed, cookie: refreshed }));
+
+  return refreshed;
+};
+
+const getSavedTrack = async () => {
+  const stored = await getValue(TRACK_KEY);
+
+  return stored ? (JSON.parse(stored) as StoredTrack) : null;
+};
 
 type Thumbnail = { url: string; width?: number; height?: number };
 
@@ -93,24 +154,27 @@ const isProbablyNowPlaying = (played: string | undefined, durationSeconds?: numb
 };
 
 export const fetchLastTrack = async () => {
-  if (!env.YTMUSIC_COOKIE) {
-    return null;
-  }
+  const saved = await getSavedTrack().catch(() => null);
+  const fallback = saved && { ...saved, status: TRACK_STATUS.OFFLINE };
 
   try {
-    const client = new YTMusic({
-      auth: { type: AuthType.BROWSER, cookie: env.YTMUSIC_COOKIE },
-    });
+    const cookie = await getFreshCookie();
 
+    if (!cookie) {
+      return fallback;
+    }
+
+    const client = new YTMusic({ auth: { type: AuthType.BROWSER, cookie } });
     const [item] = await client.getHistory();
 
     if (!item?.videoId || !item?.title) {
-      return null;
+      console.warn("[youtube-music] empty history");
+      return fallback;
     }
 
     const played = typeof item.played === "string" ? item.played : undefined;
 
-    return {
+    const track: StoredTrack = {
       name: item.title,
       artists:
         (item.artists ?? []).map((artist: { name: string }) => artist.name).join(", ") ||
@@ -118,11 +182,18 @@ export const fetchLastTrack = async () => {
       thumbnail: getThumbnailUrl(item.thumbnails, item.videoId),
       albumName: item.album?.name || item.title,
       url: `https://music.youtube.com/watch?v=${item.videoId}`,
+    };
+
+    await setValue(TRACK_KEY, JSON.stringify(track));
+
+    return {
+      ...track,
       status: isProbablyNowPlaying(played, item.duration_seconds)
         ? TRACK_STATUS.ONLINE
         : TRACK_STATUS.OFFLINE,
     };
-  } catch {
-    return null;
+  } catch (error) {
+    console.error("[youtube-music]", error);
+    return fallback;
   }
 };

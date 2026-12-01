@@ -100,3 +100,30 @@ export const decrementSortedSetValue = async (name: string, key: string) => {
     body: JSON.stringify([["ZINCRBY", name, -1, key]]),
   });
 };
+
+export const getValue = async (key: string) => {
+  const response = await fetch(`${env.KV_REST_API_URL}/pipeline`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.KV_REST_API_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify([["GET", key]]),
+    cache: "no-store",
+  });
+
+  const data = (await response.json()) as { result: string | null }[];
+
+  return data[0]?.result ?? null;
+};
+
+export const setValue = async (key: string, value: string) => {
+  await fetch(`${env.KV_REST_API_URL}/pipeline`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.KV_REST_API_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify([["SET", key, value]]),
+  });
+};
